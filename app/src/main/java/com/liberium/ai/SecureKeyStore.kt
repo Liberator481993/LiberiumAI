@@ -41,14 +41,65 @@ object SecureKeyStore {
         }.getOrDefault("")
     }
 
-    private fun getOrCreateKey(): SecretKey {
+
+    /**
+     * Stores a credential in an isolated Android Keystore entry for one provider.
+     * Provider IDs are validated before they are used in aliases or preference keys.
+     * The legacy read/write methods above remain intact for existing installations.
+     */
+    fun writeForProvider(context: Context, providerId: String, value: String) {
+        val id = validatedProviderId(providerId)
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val ivKey = "provider_${id}_iv"
+        val dataKey = "provider_${id}_data"
+        if (value.isBlank()) {
+            prefs.edit().remove(ivKey).remove(dataKey).apply()
+            return
+        }
+
+        val cipher = Cipher.getInstance(CIPHER)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey(providerAlias(id)))
+        val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+        prefs.edit()
+            .putString(ivKey, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+            .putString(dataKey, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+            .apply()
+    }
+
+    /** Returns an empty string when this provider has no saved credential. */
+    fun readForProvider(context: Context, providerId: String): String {
+        val id = validatedProviderId(providerId)
+        return runCatching {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val iv = prefs.getString("provider_${id}_iv", null) ?: return ""
+            val data = prefs.getString("provider_${id}_data", null) ?: return ""
+            val cipher = Cipher.getInstance(CIPHER)
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                getOrCreateKey(providerAlias(id)),
+                GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP))
+            )
+            String(cipher.doFinal(Base64.decode(data, Base64.NO_WRAP)), Charsets.UTF_8)
+        }.getOrDefault("")
+    }
+
+    private fun validatedProviderId(providerId: String): String {
+        require(providerId.matches(Regex("[a-z0-9._-]{1,64}"))) {
+            "Invalid AI provider ID"
+        }
+        return providerId
+    }
+
+    private fun providerAlias(providerId: String): String = "${ALIAS}_${providerId}"
+
+    private fun getOrCreateKey(alias: String = ALIAS): SecretKey {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (keyStore.getKey(ALIAS, null) as? SecretKey)?.let { return it }
+        (keyStore.getKey(alias, null) as? SecretKey)?.let { return it }
 
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         generator.init(
             KeyGenParameterSpec.Builder(
-                ALIAS,
+                alias,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
